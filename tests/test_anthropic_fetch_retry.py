@@ -33,14 +33,26 @@ class _ReadTimeout(Exception):
     pass
 
 
-def _install(monkeypatch, native, direct, remembered=None):
+def _install(monkeypatch, native, direct, remembered=None, on_error=False):
     """Fake Hermes: ``native(p)`` backs fetch_account_usage; ``direct`` (callable or None for
-    'absent on this Hermes') backs _fetch_anthropic_account_usage."""
+    'absent on this Hermes') backs _fetch_anthropic_account_usage. ``on_error=True`` models a
+    newer Hermes whose fetch_account_usage takes ``on_error``: ``native`` may then raise, and the
+    fake hands the exception to ``on_error`` and returns None, as the real boundary does."""
     calls = {"native": [], "direct": 0}
 
-    def fetch_account_usage(p):
-        calls["native"].append(p)
-        return native(p)
+    if on_error:
+        def fetch_account_usage(p, *, on_error=None):
+            calls["native"].append(p)
+            try:
+                return native(p)
+            except Exception as exc:  # noqa: BLE001 -- mirrors Hermes's fail-open boundary
+                if on_error is not None:
+                    on_error(exc)
+                return None
+    else:
+        def fetch_account_usage(p):
+            calls["native"].append(p)
+            return native(p)
 
     au = types.ModuleType("agent.account_usage")
     au.fetch_account_usage = fetch_account_usage
@@ -50,7 +62,7 @@ def _install(monkeypatch, native, direct, remembered=None):
             return direct()
         au._fetch_anthropic_account_usage = _direct
     cache = types.ModuleType("agent.account_usage_cache")
-    cache.remember_account_usage = lambda p, s, **kw: (remembered if remembered is not None else []).append((p, s))
+    cache.remember_account_usage = lambda p, s, **kw: (remembered if remembered is not None else []).append((p, s, kw))
     monkeypatch.setitem(sys.modules, "agent", types.ModuleType("agent"))
     monkeypatch.setitem(sys.modules, "agent.account_usage", au)
     monkeypatch.setitem(sys.modules, "agent.account_usage_cache", cache)
@@ -69,12 +81,17 @@ def test_native_miss_recovered_by_direct_retry(tmp_path, monkeypatch):
     remembered = []
     calls = _install(monkeypatch, native=lambda p: None if p == "anthropic" else _good(now),
                      direct=lambda: _good(now), remembered=remembered)
+    before = time.monotonic()
     plugin_mod.refresh(only={"anthropic"})
     slot, st = _core_slot(core_mod, tmp_home)
     assert slot["error"] is None and slot["last_ok_at"]
     assert st["fetch_log"][-1][1:] == ["anthropic", "ok"]
     assert calls["direct"] == 1
     assert remembered and remembered[0][0] == "anthropic"  # native success upkeep preserved
+    # stamped with when the retry STARTED, so a later-started fetch that landed first is kept
+    started = remembered[0][2].get("started_monotonic")
+    assert isinstance(started, float) and before <= started <= time.monotonic()
+    assert "identity_id" not in remembered[0][2]  # provider-wide slot, like the native path
 
 
 def test_rate_limit_recorded_without_request_details(tmp_path, monkeypatch, caplog):
@@ -83,9 +100,10 @@ def test_rate_limit_recorded_without_request_details(tmp_path, monkeypatch, capl
 
     def limited():
         raise _HTTPStatusError(429, {"retry-after": "30"})
-    _install(monkeypatch, native=lambda p: None, direct=limited)
+    calls = _install(monkeypatch, native=lambda p: None, direct=limited)
     with caplog.at_level(logging.DEBUG):
         plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 1  # exactly one retry on the failure path
     slot, st = _core_slot(core_mod, tmp_home)
     assert slot["error"]["kind"] == "fetch_error"
     assert "HTTP 429 (retry-after 30s)" in slot["error"]["message"]
@@ -135,8 +153,9 @@ def test_native_success_never_calls_the_direct_fetcher(tmp_path, monkeypatch):
 def test_no_credential_or_older_hermes_keeps_native_no_data(tmp_path, monkeypatch):
     tmp_home = tmp_path / ".hermes"
     plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
-    _install(monkeypatch, native=lambda p: None, direct=lambda: None)  # no credential resolves
+    calls = _install(monkeypatch, native=lambda p: None, direct=lambda: None)  # no credential resolves
     plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 1
     assert _core_slot(core_mod, tmp_home)[0]["error"]["kind"] == "no_data"
 
     tmp_home2 = tmp_path / ".hermes2"
@@ -156,3 +175,50 @@ def test_codex_no_data_does_not_use_the_anthropic_retry(tmp_path, monkeypatch):
     plugin_mod.refresh()
     assert calls["direct"] == 0
     assert _core_slot(core_mod, tmp_home, "openai-codex")[0]["error"]["kind"] == "no_data"
+
+
+# Newer Hermes: fetch_account_usage(on_error=) names the native failure, so the plugin knows
+# whether a retry can help before spending a second request.
+
+def test_native_rate_limit_is_recorded_without_a_second_request(tmp_path, monkeypatch, caplog):
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+
+    def limited(p):
+        raise _HTTPStatusError(429, {"retry-after": "45"})
+
+    def tripwire():
+        raise AssertionError("a rate-limited endpoint must not get an immediate second request")
+    calls = _install(monkeypatch, native=limited, direct=tripwire, on_error=True)
+    with caplog.at_level(logging.DEBUG):
+        plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 0
+    slot, st = _core_slot(core_mod, tmp_home)
+    assert slot["error"]["kind"] == "fetch_error"
+    assert slot["error"]["message"].endswith("HTTP 429 (retry-after 45s)")
+    assert TOKEN_MARKER not in repr(st) and TOKEN_MARKER not in caplog.text
+
+
+def test_native_transient_failure_still_retries_once(tmp_path, monkeypatch):
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+    now = time.time()
+
+    def flaky(p):
+        raise _ReadTimeout("read timed out")
+    calls = _install(monkeypatch, native=flaky, direct=lambda: _good(now), on_error=True)
+    plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 1
+    assert _core_slot(core_mod, tmp_home)[0]["error"] is None
+
+
+def test_native_no_credential_without_error_skips_the_retry(tmp_path, monkeypatch):
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+
+    def tripwire():
+        raise AssertionError("no native error means no credential: a retry cannot help")
+    calls = _install(monkeypatch, native=lambda p: None, direct=tripwire, on_error=True)
+    plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 0
+    assert _core_slot(core_mod, tmp_home)[0]["error"]["kind"] == "no_data"

@@ -309,8 +309,8 @@ def _usage_failure(exc: BaseException) -> str:
     ``retry-after`` when the server sent one) for an HTTP error, else the exception type name.
     Never includes ``str(exc)``, which can carry request details."""
     response = getattr(exc, "response", None)
-    status = getattr(response, "status_code", None)
-    if isinstance(status, int):
+    status = _http_status(exc)
+    if status is not None:
         retry = None
         try:
             retry = (getattr(response, "headers", None) or {}).get("retry-after")
@@ -319,6 +319,23 @@ def _usage_failure(exc: BaseException) -> str:
         retry = str(retry).strip() if retry is not None else ""
         return f"HTTP {status}" + (f" (retry-after {retry}s)" if retry.isdigit() and len(retry) <= 6 else "")
     return type(exc).__name__
+
+
+def _http_status(exc: BaseException) -> int | None:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    """Whether *fn* takes keyword *name*: the Hermes helpers gained optional keywords over time,
+    and passing one to an older Hermes raises TypeError instead of being ignored."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class UsageFetchError(RuntimeError):
@@ -343,6 +360,7 @@ def _anthropic_direct_usage():
     fetcher = getattr(au, "_fetch_anthropic_account_usage", None)
     if fetcher is None:
         return None
+    started = time.monotonic()
     try:
         snap = fetcher()
     except Exception as exc:  # noqa: BLE001 -- reduced to a credential-free description
@@ -350,10 +368,36 @@ def _anthropic_direct_usage():
     if snap is not None:
         try:  # what the native path does on success: keep Hermes's usage cache current
             from agent.account_usage_cache import remember_account_usage
-            remember_account_usage("anthropic", snap)
+            # Stamp the retry's start, as native does: a fetch that started later but landed
+            # first must not be replaced by this older reading.
+            if _accepts_keyword(remember_account_usage, "started_monotonic"):
+                remember_account_usage("anthropic", snap, started_monotonic=started)
+            else:
+                remember_account_usage("anthropic", snap)
         except Exception as exc:  # noqa: BLE001 -- cache upkeep is optional; the snapshot stands
             logger.debug("quota-router: anthropic usage cache upkeep skipped: %s", type(exc).__name__)
     return snap
+
+
+def _fetch_anthropic_usage(fetch_account_usage):
+    """Native Anthropic fetch, then at most one retry that names its failure.
+
+    Where Hermes's ``fetch_account_usage`` takes ``on_error`` it reports the native failure, so
+    no error means no credential (a retry cannot help) and a 429 is recorded without hitting a
+    rate-limited endpoint again. Older Hermes reports nothing, so its ``None`` always retries.
+    """
+    errors: list = []
+    if _accepts_keyword(fetch_account_usage, "on_error"):
+        snap = fetch_account_usage("anthropic", on_error=errors.append)
+        if snap is not None or not errors:
+            return snap
+        if _http_status(errors[-1]) == 429:
+            raise UsageFetchError(_usage_failure(errors[-1])) from None
+    else:
+        snap = fetch_account_usage("anthropic")
+        if snap is not None:
+            return snap
+    return _anthropic_direct_usage()
 
 
 def _fetch_usage(provider: str):
@@ -364,16 +408,14 @@ def _fetch_usage(provider: str):
     that same pool row, exactly as inference would. A read-only fetch could not, so a row the
     server revoked before its expiry stayed stale until inference happened to use it.
 
-    Anthropic no-data gets one retry that reports its failure (``_anthropic_direct_usage``).
+    Anthropic gets at most one retry that reports its failure (``_fetch_anthropic_usage``).
     """
     from agent.account_usage import fetch_account_usage
 
-    snap = fetch_account_usage(provider)
-    if snap is not None:
-        return snap
     if provider == "anthropic":
-        return _anthropic_direct_usage()
-    if provider != "openai-codex":
+        return _fetch_anthropic_usage(fetch_account_usage)
+    snap = fetch_account_usage(provider)
+    if snap is not None or provider != "openai-codex":
         return snap
     try:
         for base_url, token in _codex_pool_credentials():

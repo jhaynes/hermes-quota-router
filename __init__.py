@@ -383,9 +383,10 @@ def _anthropic_direct_usage():
     return snap
 
 
-# Native failures a same-refresh retry cannot fix: rate-limited (429), a credential the server still
-# rejects after Hermes's own 401 refresh (a retry would only repeat that refresh and GET), or a
-# permission denial (403).
+# Native failures a same-refresh retry cannot fix: rate-limited (429), a rejected credential (401;
+# Hermes already made its own refresh attempt where one applies, so a retry would only repeat it),
+# or a permission denial (403). A transient failure inside Hermes's refresh also surfaces as 401;
+# the next scheduled refresh retries it.
 _NO_RETRY_STATUSES = frozenset({401, 403, 429})
 
 
@@ -393,8 +394,8 @@ def _fetch_anthropic_usage(fetch_account_usage):
     """Native Anthropic fetch, then at most one retry that names its failure.
 
     Where Hermes's ``fetch_account_usage`` takes ``on_error`` it reports the native failure, so
-    no error means no credential (a retry cannot help). A 429 (rate-limited), 401 (still rejected
-    after Hermes's own token refresh) or 403 (denied) is recorded without asking again. Older Hermes reports
+    no error means no credential (a retry cannot help). A 429 (rate-limited), 401 (rejected, after
+    Hermes's own refresh attempt where one applies) or 403 (denied) is recorded without asking again. Older Hermes reports
     nothing, so its ``None`` always retries.
     """
     errors: list = []

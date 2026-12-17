@@ -8,6 +8,7 @@ import sys
 import time
 import types
 
+import pytest
 from test_init_queue import _load_plugin
 
 _UNSET = object()
@@ -246,14 +247,15 @@ def test_native_success_on_on_error_hermes_never_retries(tmp_path, monkeypatch):
     assert _core_slot(core_mod, tmp_home)[0]["error"] is None
 
 
-def test_native_rejected_credential_is_recorded_without_a_second_request(tmp_path, monkeypatch):
-    # Hermes already tried its own token refresh inside the native call; a retry would only
-    # repeat the refresh and the rejected GET.
+@pytest.mark.parametrize("status", [401, 403])
+def test_native_rejected_credential_is_recorded_without_a_second_request(tmp_path, monkeypatch, status):
+    # 401: Hermes already made its own refresh attempt inside the native call where one applies,
+    # so a retry would only repeat it and the rejected GET. 403: denied; no retry can change it.
     tmp_home = tmp_path / ".hermes"
     plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
 
     def rejected(p):
-        raise _HTTPStatusError(401)
+        raise _HTTPStatusError(status)
 
     def tripwire():
         raise AssertionError("a rejected credential must not get an immediate second request")
@@ -261,7 +263,7 @@ def test_native_rejected_credential_is_recorded_without_a_second_request(tmp_pat
     plugin_mod.refresh(only={"anthropic"})
     assert calls["direct"] == 0
     slot, st = _core_slot(core_mod, tmp_home)
-    assert slot["error"]["kind"] == "fetch_error" and slot["error"]["message"].endswith("HTTP 401")
+    assert slot["error"]["kind"] == "fetch_error" and slot["error"]["message"].endswith(f"HTTP {status}")
     assert TOKEN_MARKER not in repr(st)
 
 

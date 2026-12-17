@@ -304,6 +304,58 @@ def _redeem_codex_credit(credit_id: str):
         return "unavailable", f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
+def _usage_failure(exc: BaseException) -> str:
+    """Credential-free description of a failed usage GET: ``HTTP <status>`` (plus a numeric
+    ``retry-after`` when the server sent one) for an HTTP error, else the exception type name.
+    Never includes ``str(exc)``, which can carry request details."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        retry = None
+        try:
+            retry = (getattr(response, "headers", None) or {}).get("retry-after")
+        except Exception:  # noqa: BLE001 -- the header is optional detail; the status suffices
+            retry = None
+        retry = str(retry).strip() if retry is not None else ""
+        return f"HTTP {status}" + (f" (retry-after {retry}s)" if retry.isdigit() and len(retry) <= 6 else "")
+    return type(exc).__name__
+
+
+class UsageFetchError(RuntimeError):
+    """A usage GET failed; the message is credential-free (see ``_usage_failure``)."""
+
+
+def _anthropic_direct_usage():
+    """Retry a native no-data Anthropic read once through Hermes's own Anthropic fetcher.
+
+    ``fetch_account_usage`` swallows every exception, so its ``None`` hides whether the GET
+    was rate-limited, rejected or timed out, and one transient miss ages the snapshot toward
+    ``stale_after_s`` (a dispatcher that refuses stale quota then stops using the route). The
+    private fetcher shares the native credential resolution, headers and parser; only its
+    exception handling differs, so a retry that succeeds is the native result, and one that
+    fails names the failure. Returns ``None`` when the helper is absent (older Hermes) or no
+    credential resolves (native no_data stands); raises ``UsageFetchError`` otherwise.
+    Retire once the public fetcher reports why it returned nothing.
+    """
+    import importlib
+
+    au = importlib.import_module("agent.account_usage")
+    fetcher = getattr(au, "_fetch_anthropic_account_usage", None)
+    if fetcher is None:
+        return None
+    try:
+        snap = fetcher()
+    except Exception as exc:  # noqa: BLE001 -- reduced to a credential-free description
+        raise UsageFetchError(_usage_failure(exc)) from None
+    if snap is not None:
+        try:  # what the native path does on success: keep Hermes's usage cache current
+            from agent.account_usage_cache import remember_account_usage
+            remember_account_usage("anthropic", snap)
+        except Exception as exc:  # noqa: BLE001 -- cache upkeep is optional; the snapshot stands
+            logger.debug("quota-router: anthropic usage cache upkeep skipped: %s", type(exc).__name__)
+    return snap
+
+
 def _fetch_usage(provider: str):
     """Keep the native fetch first; recover account quota hidden by model-only benches.
 
@@ -311,11 +363,17 @@ def _fetch_usage(provider: str):
     fetched as an explicit credential, the live-agent path: on a 401 Hermes force-refreshes
     that same pool row, exactly as inference would. A read-only fetch could not, so a row the
     server revoked before its expiry stayed stale until inference happened to use it.
+
+    Anthropic no-data gets one retry that reports its failure (``_anthropic_direct_usage``).
     """
     from agent.account_usage import fetch_account_usage
 
     snap = fetch_account_usage(provider)
-    if snap is not None or provider != "openai-codex":
+    if snap is not None:
+        return snap
+    if provider == "anthropic":
+        return _anthropic_direct_usage()
+    if provider != "openai-codex":
         return snap
     try:
         for base_url, token in _codex_pool_credentials():

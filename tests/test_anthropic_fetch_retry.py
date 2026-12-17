@@ -10,6 +10,8 @@ import types
 
 from test_init_queue import _load_plugin
 
+_UNSET = object()
+
 TOKEN_MARKER = "sk-ant-oat01-SYNTHETIC-DO-NOT-LEAK"
 
 
@@ -59,10 +61,17 @@ def _install(monkeypatch, native, direct, remembered=None, on_error=False):
     if direct is not None:
         def _direct():
             calls["direct"] += 1
+            calls["direct_at"] = time.monotonic()
             return direct()
         au._fetch_anthropic_account_usage = _direct
     cache = types.ModuleType("agent.account_usage_cache")
-    cache.remember_account_usage = lambda p, s, **kw: (remembered if remembered is not None else []).append((p, s, kw))
+
+    def remember_account_usage(p, s, *, identity_id=_UNSET, base_url=_UNSET, started_monotonic=_UNSET):
+        # Hermes's real keyword-only signature, so keyword detection sees what production sees.
+        kw = {k: v for k, v in (("identity_id", identity_id), ("base_url", base_url),
+                                ("started_monotonic", started_monotonic)) if v is not _UNSET}
+        (remembered if remembered is not None else []).append((p, s, kw))
+    cache.remember_account_usage = remember_account_usage
     monkeypatch.setitem(sys.modules, "agent", types.ModuleType("agent"))
     monkeypatch.setitem(sys.modules, "agent.account_usage", au)
     monkeypatch.setitem(sys.modules, "agent.account_usage_cache", cache)
@@ -90,7 +99,7 @@ def test_native_miss_recovered_by_direct_retry(tmp_path, monkeypatch):
     assert remembered and remembered[0][0] == "anthropic"  # native success upkeep preserved
     # stamped with when the retry STARTED, so a later-started fetch that landed first is kept
     started = remembered[0][2].get("started_monotonic")
-    assert isinstance(started, float) and before <= started <= time.monotonic()
+    assert isinstance(started, float) and before <= started <= calls["direct_at"]  # before the GET
     assert "identity_id" not in remembered[0][2]  # provider-wide slot, like the native path
 
 
@@ -222,3 +231,53 @@ def test_native_no_credential_without_error_skips_the_retry(tmp_path, monkeypatc
     plugin_mod.refresh(only={"anthropic"})
     assert calls["direct"] == 0
     assert _core_slot(core_mod, tmp_home)[0]["error"]["kind"] == "no_data"
+
+
+def test_native_success_on_on_error_hermes_never_retries(tmp_path, monkeypatch):
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+    now = time.time()
+
+    def tripwire():
+        raise AssertionError("direct fetcher must not run after a native success")
+    calls = _install(monkeypatch, native=lambda p: _good(now), direct=tripwire, on_error=True)
+    plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 0 and calls["native"] == ["anthropic"]
+    assert _core_slot(core_mod, tmp_home)[0]["error"] is None
+
+
+def test_native_rejected_credential_is_recorded_without_a_second_request(tmp_path, monkeypatch):
+    # Hermes already tried its own token refresh inside the native call; a retry would only
+    # repeat the refresh and the rejected GET.
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+
+    def rejected(p):
+        raise _HTTPStatusError(401)
+
+    def tripwire():
+        raise AssertionError("a rejected credential must not get an immediate second request")
+    calls = _install(monkeypatch, native=rejected, direct=tripwire, on_error=True)
+    plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 0
+    slot, st = _core_slot(core_mod, tmp_home)
+    assert slot["error"]["kind"] == "fetch_error" and slot["error"]["message"].endswith("HTTP 401")
+    assert TOKEN_MARKER not in repr(st)
+
+
+def test_kwargs_wrapper_over_older_hermes_is_not_handed_on_error(tmp_path, monkeypatch):
+    # A (*args, **kwargs) wrapper without functools.wraps says nothing about the wrapped
+    # function: passing on_error through it to an older Hermes would raise TypeError.
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+    now = time.time()
+    calls = _install(monkeypatch, native=lambda p: None, direct=lambda: _good(now))
+    au = sys.modules["agent.account_usage"]
+    older = au.fetch_account_usage
+
+    def wrapper(*args, **kwargs):
+        return older(*args, **kwargs)
+    au.fetch_account_usage = wrapper
+    plugin_mod.refresh(only={"anthropic"})
+    assert calls["direct"] == 1
+    assert _core_slot(core_mod, tmp_home)[0]["error"] is None

@@ -327,15 +327,19 @@ def _http_status(exc: BaseException) -> int | None:
 
 
 def _accepts_keyword(fn, name: str) -> bool:
-    """Whether *fn* takes keyword *name*: the Hermes helpers gained optional keywords over time,
-    and passing one to an older Hermes raises TypeError instead of being ignored."""
+    """Whether *fn* declares keyword *name*: the Hermes helpers gained optional keywords over
+    time, and passing one to an older Hermes raises TypeError instead of being ignored. Only an
+    explicit parameter counts (``functools.wraps``/``partial`` are followed): a bare ``**kwargs``
+    wrapper says nothing about whether the function it forwards to takes *name*."""
     import inspect
 
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    param = params.get(name)
+    return param is not None and param.kind in (inspect.Parameter.KEYWORD_ONLY,
+                                                inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
 
 class UsageFetchError(RuntimeError):
@@ -379,19 +383,26 @@ def _anthropic_direct_usage():
     return snap
 
 
+# Native failures a same-refresh retry cannot fix: rate-limited (429), a credential the server still
+# rejects after Hermes's own 401 refresh (a retry would only repeat that refresh and GET), or a
+# permission denial (403).
+_NO_RETRY_STATUSES = frozenset({401, 403, 429})
+
+
 def _fetch_anthropic_usage(fetch_account_usage):
     """Native Anthropic fetch, then at most one retry that names its failure.
 
     Where Hermes's ``fetch_account_usage`` takes ``on_error`` it reports the native failure, so
-    no error means no credential (a retry cannot help) and a 429 is recorded without hitting a
-    rate-limited endpoint again. Older Hermes reports nothing, so its ``None`` always retries.
+    no error means no credential (a retry cannot help). A 429 (rate-limited), 401 (still rejected
+    after Hermes's own token refresh) or 403 (denied) is recorded without asking again. Older Hermes reports
+    nothing, so its ``None`` always retries.
     """
     errors: list = []
     if _accepts_keyword(fetch_account_usage, "on_error"):
         snap = fetch_account_usage("anthropic", on_error=errors.append)
         if snap is not None or not errors:
             return snap
-        if _http_status(errors[-1]) == 429:
+        if _http_status(errors[-1]) in _NO_RETRY_STATUSES:
             raise UsageFetchError(_usage_failure(errors[-1])) from None
     else:
         snap = fetch_account_usage("anthropic")

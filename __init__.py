@@ -304,6 +304,114 @@ def _redeem_codex_credit(credit_id: str):
         return "unavailable", f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
+def _usage_failure(exc: BaseException) -> str:
+    """Credential-free description of a failed usage GET: ``HTTP <status>`` (plus a numeric
+    ``retry-after`` when the server sent one) for an HTTP error, else the exception type name.
+    Never includes ``str(exc)``, which can carry request details."""
+    response = getattr(exc, "response", None)
+    status = _http_status(exc)
+    if status is not None:
+        retry = None
+        try:
+            retry = (getattr(response, "headers", None) or {}).get("retry-after")
+        except Exception:  # noqa: BLE001 -- the header is optional detail; the status suffices
+            retry = None
+        retry = str(retry).strip() if retry is not None else ""
+        return f"HTTP {status}" + (f" (retry-after {retry}s)" if retry.isdigit() and len(retry) <= 6 else "")
+    return type(exc).__name__
+
+
+def _http_status(exc: BaseException) -> int | None:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    """Whether *fn* declares keyword *name*: the Hermes helpers gained optional keywords over
+    time, and passing one to an older Hermes raises TypeError instead of being ignored. Only an
+    explicit parameter counts (``functools.wraps``/``partial`` are followed): a bare ``**kwargs``
+    wrapper says nothing about whether the function it forwards to takes *name*."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get(name)
+    return param is not None and param.kind in (inspect.Parameter.KEYWORD_ONLY,
+                                                inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
+
+class UsageFetchError(RuntimeError):
+    """A usage GET failed; the message is credential-free (see ``_usage_failure``)."""
+
+
+def _anthropic_direct_usage():
+    """Retry a native no-data Anthropic read once through Hermes's own Anthropic fetcher.
+
+    ``fetch_account_usage`` swallows every exception, so its ``None`` hides whether the GET
+    was rate-limited, rejected or timed out, and one transient miss ages the snapshot toward
+    ``stale_after_s`` (a dispatcher that refuses stale quota then stops using the route). The
+    private fetcher shares the native credential resolution, headers and parser; only its
+    exception handling differs, so a retry that succeeds is the native result, and one that
+    fails names the failure. Returns ``None`` when the helper is absent (older Hermes) or no
+    credential resolves (native no_data stands); raises ``UsageFetchError`` otherwise.
+    Retire once the public fetcher reports why it returned nothing.
+    """
+    import importlib
+
+    au = importlib.import_module("agent.account_usage")
+    fetcher = getattr(au, "_fetch_anthropic_account_usage", None)
+    if fetcher is None:
+        return None
+    started = time.monotonic()
+    try:
+        snap = fetcher()
+    except Exception as exc:  # noqa: BLE001 -- reduced to a credential-free description
+        raise UsageFetchError(_usage_failure(exc)) from None
+    if snap is not None:
+        try:  # what the native path does on success: keep Hermes's usage cache current
+            from agent.account_usage_cache import remember_account_usage
+            # Stamp the retry's start, as native does: a fetch that started later but landed
+            # first must not be replaced by this older reading.
+            if _accepts_keyword(remember_account_usage, "started_monotonic"):
+                remember_account_usage("anthropic", snap, started_monotonic=started)
+            else:
+                remember_account_usage("anthropic", snap)
+        except Exception as exc:  # noqa: BLE001 -- cache upkeep is optional; the snapshot stands
+            logger.debug("quota-router: anthropic usage cache upkeep skipped: %s", type(exc).__name__)
+    return snap
+
+
+# Native failures a same-refresh retry cannot fix: rate-limited (429), a rejected credential (401;
+# Hermes already made its own refresh attempt where one applies, so a retry would only repeat it),
+# or a permission denial (403). A transient failure inside Hermes's refresh also surfaces as 401;
+# the next scheduled refresh retries it.
+_NO_RETRY_STATUSES = frozenset({401, 403, 429})
+
+
+def _fetch_anthropic_usage(fetch_account_usage):
+    """Native Anthropic fetch, then at most one retry that names its failure.
+
+    Where Hermes's ``fetch_account_usage`` takes ``on_error`` it reports the native failure, so
+    no error means no credential (a retry cannot help). A 429 (rate-limited), 401 (rejected, after
+    Hermes's own refresh attempt where one applies) or 403 (denied) is recorded without asking again. Older Hermes reports
+    nothing, so its ``None`` always retries.
+    """
+    errors: list = []
+    if _accepts_keyword(fetch_account_usage, "on_error"):
+        snap = fetch_account_usage("anthropic", on_error=errors.append)
+        if snap is not None or not errors:
+            return snap
+        if _http_status(errors[-1]) in _NO_RETRY_STATUSES:
+            raise UsageFetchError(_usage_failure(errors[-1])) from None
+    else:
+        snap = fetch_account_usage("anthropic")
+        if snap is not None:
+            return snap
+    return _anthropic_direct_usage()
+
+
 def _fetch_usage(provider: str):
     """Keep the native fetch first; recover account quota hidden by model-only benches.
 
@@ -311,9 +419,13 @@ def _fetch_usage(provider: str):
     fetched as an explicit credential, the live-agent path: on a 401 Hermes force-refreshes
     that same pool row, exactly as inference would. A read-only fetch could not, so a row the
     server revoked before its expiry stayed stale until inference happened to use it.
+
+    Anthropic gets at most one retry that reports its failure (``_fetch_anthropic_usage``).
     """
     from agent.account_usage import fetch_account_usage
 
+    if provider == "anthropic":
+        return _fetch_anthropic_usage(fetch_account_usage)
     snap = fetch_account_usage(provider)
     if snap is not None or provider != "openai-codex":
         return snap

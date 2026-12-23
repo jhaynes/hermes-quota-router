@@ -346,6 +346,18 @@ class UsageFetchError(RuntimeError):
     """A usage GET failed; the message is credential-free (see ``_usage_failure``)."""
 
 
+class UsageFetchSkipped(Exception):
+    """This process cannot read the provider credential: a multiplexed gateway outside any
+    profile's secret scope (Hermes's ``UnscopedSecretError``). That says nothing about the
+    provider, so the refresh records nothing and cannot trip the fetch backoff; the scheduled
+    refresh, which can read the credential, fetches instead."""
+
+
+def _unscoped_secret(exc: BaseException) -> bool:
+    # Matched by name: ``agent.secret_scope`` is absent on older Hermes this plugin supports.
+    return any(c.__name__ == "UnscopedSecretError" for c in type(exc).__mro__)
+
+
 def _anthropic_direct_usage():
     """Retry a native no-data Anthropic read once through Hermes's own Anthropic fetcher.
 
@@ -355,7 +367,8 @@ def _anthropic_direct_usage():
     private fetcher shares the native credential resolution, headers and parser; only its
     exception handling differs, so a retry that succeeds is the native result, and one that
     fails names the failure. Returns ``None`` when the helper is absent (older Hermes) or no
-    credential resolves (native no_data stands); raises ``UsageFetchError`` otherwise.
+    credential resolves (native no_data stands); raises ``UsageFetchSkipped`` when this process
+    cannot read the credential at all, and ``UsageFetchError`` otherwise.
     Retire once the public fetcher reports why it returned nothing.
     """
     import importlib
@@ -368,6 +381,8 @@ def _anthropic_direct_usage():
     try:
         snap = fetcher()
     except Exception as exc:  # noqa: BLE001 -- reduced to a credential-free description
+        if _unscoped_secret(exc):
+            raise UsageFetchSkipped() from None
         raise UsageFetchError(_usage_failure(exc)) from None
     if snap is not None:
         try:  # what the native path does on success: keep Hermes's usage cache current
@@ -396,13 +411,16 @@ def _fetch_anthropic_usage(fetch_account_usage):
     Where Hermes's ``fetch_account_usage`` takes ``on_error`` it reports the native failure, so
     no error means no credential (a retry cannot help). A 429 (rate-limited), 401 (rejected, after
     Hermes's own refresh attempt where one applies) or 403 (denied) is recorded without asking again. Older Hermes reports
-    nothing, so its ``None`` always retries.
+    nothing, so its ``None`` always retries. A credential this process cannot read (a multiplexed
+    gateway outside a profile scope) skips the refresh on either shape (``UsageFetchSkipped``).
     """
     errors: list = []
     if _accepts_keyword(fetch_account_usage, "on_error"):
         snap = fetch_account_usage("anthropic", on_error=errors.append)
         if snap is not None or not errors:
             return snap
+        if _unscoped_secret(errors[-1]):
+            raise UsageFetchSkipped()
         if _http_status(errors[-1]) in _NO_RETRY_STATUSES:
             raise UsageFetchError(_usage_failure(errors[-1])) from None
     else:
@@ -459,6 +477,9 @@ def refresh(now: float | None = None, snapshots: dict | None = None, drain: bool
                 continue
             try:
                 snap = _fetch_usage(p)
+            except UsageFetchSkipped:
+                logger.debug("quota-router: %s usage fetch skipped: no profile secret scope here", p)
+                continue
             except Exception as exc:
                 logger.warning("quota-router: usage fetch for %s failed: %s", p, exc)
                 outcomes[p] = (False, "fetch_error", f"{type(exc).__name__}: {exc}")

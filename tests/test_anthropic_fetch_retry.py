@@ -283,3 +283,54 @@ def test_kwargs_wrapper_over_older_hermes_is_not_handed_on_error(tmp_path, monke
     plugin_mod.refresh(only={"anthropic"})
     assert calls["direct"] == 1
     assert _core_slot(core_mod, tmp_home)[0]["error"] is None
+
+
+# A multiplexed Hermes gateway reads credentials only inside a profile's secret scope; a plugin
+# hook that fetches outside one gets UnscopedSecretError. That says nothing about the provider:
+# the refresh is skipped, not recorded, so it cannot trip the fetch backoff that also gates the
+# scheduled (scoped) refresh.
+
+class UnscopedSecretError(RuntimeError):
+    """Named like Hermes's ``agent.secret_scope.UnscopedSecretError``."""
+
+
+def _anthropic_log(core_mod, tmp_home):
+    st = core_mod.read_state(tmp_home / "cache" / "quota-router" / "state.json")
+    rows = [r for r in st.get("fetch_log", []) if r[1] == "anthropic"]
+    core = ((st["providers"].get("anthropic") or {}).get("fetch") or {}).get("core") or {}
+    return rows, core.get("error"), st
+
+
+def test_unscoped_secret_on_the_retry_skips_the_refresh(tmp_path, monkeypatch, caplog):
+    # Older Hermes swallows the scope error into None; the raising retry then names it.
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+    now = time.time()
+
+    def unscoped():
+        raise UnscopedSecretError("Hermes could not read this profile's API key")
+    calls = _install(monkeypatch, native=lambda p: None if p == "anthropic" else _good(now),
+                     direct=unscoped)
+    with caplog.at_level(logging.WARNING):
+        plugin_mod.refresh()
+    rows, error, _ = _anthropic_log(core_mod, tmp_home)
+    assert calls["direct"] == 1
+    assert rows == [] and error is None  # nothing toward the backoff, no error shown
+    assert "usage fetch for anthropic failed" not in caplog.text
+    assert _core_slot(core_mod, tmp_home, "openai-codex")[0]["error"] is None  # others unaffected
+
+
+def test_unscoped_secret_reported_natively_skips_without_a_retry(tmp_path, monkeypatch):
+    tmp_home = tmp_path / ".hermes"
+    plugin_mod, core_mod = _load_plugin(tmp_home, monkeypatch)
+
+    def unscoped(p):
+        raise UnscopedSecretError("Hermes could not read this profile's API key")
+
+    def unscoped_direct():
+        raise UnscopedSecretError("Hermes could not read this profile's API key")
+    calls = _install(monkeypatch, native=unscoped, direct=unscoped_direct, on_error=True)
+    plugin_mod.refresh(only={"anthropic"})
+    rows, error, _ = _anthropic_log(core_mod, tmp_home)
+    assert calls["direct"] == 0  # the same process cannot read it on a second try either
+    assert rows == [] and error is None
